@@ -2,6 +2,9 @@
 
 Thanks for helping! Issues and pull requests are welcome.
 
+For the architecture, invariants, testing techniques and the release
+checklist, read the [developer guide](DEVELOPMENT.md).
+
 ## Ground rules
 
 - `lib/` must stay pure Dart: no Flutter imports, and `dart:io` only behind
