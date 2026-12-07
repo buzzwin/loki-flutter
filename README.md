@@ -1,0 +1,203 @@
+# loki_flutter
+
+Ship logs from Dart and Flutter apps to [Grafana Loki](https://grafana.com/oss/loki/),
+with batching, an offline queue, retries with backoff, and a label guard that
+keeps your Loki healthy.
+
+> **Unofficial community package.** `loki_flutter` is not affiliated with,
+> endorsed by, or supported by Grafana Labs. "Grafana" and "Loki" are
+> trademarks of Grafana Labs.
+
+- Works everywhere Dart runs: iOS, Android, web, macOS, Windows, Linux and
+  server Dart. The core has no Flutter dependency.
+- Plugs into [`package:logging`](https://pub.dev/packages/logging).
+- Batches by size and time, and flushes when the app goes to the background.
+- Keeps unsent logs in a queue (in memory, or on disk with `FileLogStore`)
+  and retries with exponential backoff and jitter. The queue is capped; the
+  oldest entries are dropped first.
+- Retries `429` and `5xx`, drops batches Loki rejects with other `4xx`.
+- Never throws into your app, never blocks the UI, and never logs its own
+  failures in a loop.
+
+## Install
+
+```sh
+dart pub add loki_flutter logging
+```
+
+## Quick start
+
+```dart
+import 'package:logging/logging.dart';
+import 'package:loki_flutter/loki_flutter.dart';
+
+final loki = LokiLogHandler(
+  client: LokiClient(
+    endpoint: Uri.parse('https://logs.example.com'), // your gateway
+    bearerToken: shortLivedTokenFromYourBackend,
+  ),
+  labels: {'app': 'shop', 'env': 'prod', 'version': '1.4.0'},
+);
+
+Logger.root.level = Level.INFO;
+Logger.root.onRecord.listen(loki.call);
+
+final log = Logger('checkout');
+log.info('cart opened');
+log.info(LokiMessage('payment ok', fields: {'orderId': 1234, 'ms': 412}));
+log.severe('payment failed', error, stackTrace);
+```
+
+Every entry gets `platform` (`android`, `ios`, `web`, `macos`, ...) and
+`level` (`debug`, `info`, `warn`, `error`, `critical`) labels automatically.
+The log line is JSON by default (`{"msg":"payment ok","logger":"checkout","orderId":1234,...}`),
+so in Grafana you can query:
+
+```logql
+{app="shop", level="error"} | json | orderId > 1000
+```
+
+Prefer logfmt? Pass `lineFormat: LokiLineFormat.logfmt`.
+
+### Flutter: lifecycle and offline queue
+
+The core package does not import Flutter, so wire the lifecycle yourself
+with a few lines:
+
+```dart
+class LokiLifecycleObserver with WidgetsBindingObserver {
+  LokiLifecycleObserver(this.loki);
+  final LokiLogHandler loki;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final mapped = LokiLifecycleState.values
+        .where((s) => s.name == state.name)
+        .firstOrNull;
+    if (mapped != null) loki.handleLifecycle(mapped);
+  }
+}
+
+WidgetsBinding.instance.addObserver(LokiLifecycleObserver(loki));
+```
+
+On `paused`, `hidden` and `detached` the queue is persisted and sent; on
+`resumed` any pending retry happens immediately.
+
+To keep unsent logs across restarts, use a `FileLogStore` (for example in
+the directory from `path_provider`'s `getApplicationSupportDirectory()`):
+
+```dart
+final loki = LokiLogHandler(
+  client: client,
+  store: FileLogStore('${dir.path}/loki_queue.json'),
+  options: const LokiOptions(
+    batchSize: 100,
+    flushInterval: Duration(seconds: 5),
+    maxQueuedEntries: 10000,
+  ),
+);
+```
+
+On the web `FileLogStore` falls back to memory (`FileLogStore.isSupported`
+is `false`). You can implement `LogStore` yourself for other storage.
+
+### Flutter: uncaught errors
+
+```dart
+final hooks = LokiErrorHooks(); // logs to Logger('error')
+FlutterError.onError = (details) {
+  hooks.onFlutterError(details);
+  FlutterError.presentError(details);
+};
+PlatformDispatcher.instance.onError = hooks.onPlatformError;
+```
+
+Errors are logged at `SEVERE` with the error and stack trace in the line.
+For code outside Flutter, use `runZonedGuarded(body, hooks.onZoneError)`.
+
+### Lower level: `LokiClient`
+
+```dart
+final client = LokiClient(endpoint: Uri.parse('http://localhost:3100'));
+final result = await client.push([
+  LokiEntry(timestamp: DateTime.now(), line: 'hello', labels: {'app': 'cli'}),
+]);
+print(result); // never throws; check result.success / result.retryable
+```
+
+If `endpoint` has no path, `/loki/api/v1/push` is appended. Any other path
+is used as given, so a gateway can expose its own route. `headers` adds
+custom headers and `tenantId` sets `X-Scope-OrgID`.
+
+## Use a gateway, not Loki credentials
+
+**Do not ship Loki (or Grafana Cloud) credentials in your app.** Anything in
+an app binary or a web bundle can be extracted, and a Loki write token lets
+anyone write (and with some setups read) your logs.
+
+Instead, point `LokiClient` at a small gateway you control that:
+
+- authenticates the app (your normal user session, App Check / Play
+  Integrity / App Attest, or short-lived tokens it issues),
+- adds the real Loki credentials server-side,
+- enforces rate limits and payload size per user or device,
+- can re-check labels and drop anything unexpected,
+- sets CORS headers if you ship to the web (Loki does not send them).
+
+A reverse proxy (nginx, Envoy, Cloudflare Worker, a Cloud Function) is enough.
+`bearerToken` and `headers` exist so the app can authenticate to that
+gateway.
+
+## Label best practices
+
+Loki indexes each distinct label set as a separate stream. Labels with many
+values (user ids, request ids, URLs, error messages) create huge numbers of
+streams and make Loki slow and expensive.
+
+`loki_flutter` therefore only lets a short allow-list become labels:
+`app`, `env`, `platform`, `level`, `version`. Anything else you pass as a
+label is moved into the log line, and in debug builds a warning is logged
+once per key:
+
+```dart
+log.info(LokiMessage('opened', labels: {'user_id': id})); // -> in the line
+```
+
+Query those values with a parser instead: `{app="shop"} | json | user_id="42"`.
+
+You can change the allow-list with `allowedLabels:`. Only add keys with a
+small, fixed set of values (for example `region` or `flavor`).
+
+## How it compares
+
+`loki_flutter` complements crash reporters such as Sentry or Firebase
+Crashlytics; it does not replace them. Crash reporters group crashes, do
+symbolication and alerting on releases. Loki keeps your full application
+logs, including errors, next to your backend logs in Grafana, so you can
+follow a user flow across client and server. Many apps run both.
+
+## Try it locally
+
+The [example](example/) app and a `docker-compose.yml` with Loki and Grafana
+live in `example/`:
+
+```sh
+cd example
+docker compose up -d
+flutter create . --platforms=android,ios,web,macos   # generate platform folders once
+flutter run
+```
+
+Then open Grafana at http://localhost:3000, go to Explore, pick Loki and run
+`{app="loki_flutter_example"} | json`. See [example/README.md](example/README.md)
+for emulator and platform notes.
+
+## Not in v0.1
+
+OTLP export, a reference gateway, Grafana dashboards, and crash
+symbolication are out of scope for now.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under the [MIT license](LICENSE).
