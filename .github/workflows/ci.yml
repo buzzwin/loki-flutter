@@ -16,9 +16,13 @@ jobs:
       - uses: dart-lang/setup-dart@v1
         with:
           sdk: ${{ matrix.sdk }}
-      - run: dart pub get
+      - run: dart pub get --no-example
+      # Lint rules differ between very_good_analysis versions, so only
+      # enforce formatting and lints on the stable SDK.
       - run: dart format --output=none --set-exit-if-changed .
+        if: matrix.sdk == 'stable'
       - run: dart analyze --fatal-infos
+        if: matrix.sdk == 'stable'
       - run: dart test
       - run: dart test -p chrome
       - run: dart pub publish --dry-run
