@@ -15,7 +15,10 @@ keeps your Loki healthy.
 - Keeps unsent logs in a queue (in memory, or on disk with `FileLogStore`)
   and retries with exponential backoff and jitter. The queue is capped; the
   oldest entries are dropped first.
-- Retries `429` and `5xx`, drops batches Loki rejects with other `4xx`.
+- Retries `401`, `408`, `429` and `5xx`; drops batches Loki rejects with
+  other `4xx`.
+- Refreshes credentials per request, caps line and request sizes, and has a
+  `beforeSend` hook for redacting personal data.
 - Never throws into your app, never blocks the UI, and never logs its own
   failures in a loop.
 
@@ -34,7 +37,8 @@ import 'package:loki_flutter/loki_flutter.dart';
 final loki = LokiLogHandler(
   client: LokiClient(
     endpoint: Uri.parse('https://logs.example.com'), // your gateway
-    bearerToken: shortLivedTokenFromYourBackend,
+    headersProvider: () async =>
+        {'Authorization': 'Bearer ${await auth.lokiToken()}'},
   ),
   labels: {'app': 'shop', 'env': 'prod', 'version': '1.4.0'},
 );
@@ -101,6 +105,46 @@ final loki = LokiLogHandler(
 
 On the web `FileLogStore` falls back to memory (`FileLogStore.isSupported`
 is `false`). You can implement `LogStore` yourself for other storage.
+`FileLogStore` only re-encodes batches that changed and decodes on a
+background isolate, so a large offline backlog doesn't stall the UI. Use one
+file per isolate.
+
+### Redacting personal data
+
+`beforeSend` sees every event before it is queued. Return a changed event,
+or `null` to drop it:
+
+```dart
+final email = RegExp(r'[\w.+-]+@[\w-]+\.[\w.]+');
+
+final loki = LokiLogHandler(
+  client: client,
+  beforeSend: (event) {
+    if (event.loggerName == 'http.body') return null;      // drop
+    return event
+        .redacted(email)                                   // everywhere
+        .copyWith(stackTrace: null);                       // or remove
+  },
+);
+```
+
+`redacted` replaces matches in the message, error, stack trace and every
+string field, including nested maps and lists. If `beforeSend` throws, the
+entry is dropped rather than sent unredacted. Labels it adds still go
+through the label guard.
+
+### Size limits
+
+Loki rejects lines over 256 KB by default and rate-limits large pushes, so:
+
+- strings longer than `maxFieldLength` (16K chars) are cut with a
+  `…[truncated N chars]` marker and the line gets `truncated: true`;
+- a line still over `maxLineBytes` (64 KB) is replaced by a short line with
+  the start of the message, `truncated: true` and `original_bytes`;
+- batches are cut at `batchSize` entries or about `maxBatchBytes` (1 MB),
+  whichever comes first.
+
+All three are `LokiOptions` fields.
 
 ### Flutter: uncaught errors
 
@@ -146,8 +190,10 @@ Instead, point `LokiClient` at a small gateway you control that:
 - sets CORS headers if you ship to the web (Loki does not send them).
 
 A reverse proxy (nginx, Envoy, Cloudflare Worker, a Cloud Function) is enough.
-`bearerToken` and `headers` exist so the app can authenticate to that
-gateway.
+`headersProvider`, `bearerToken` and `headers` exist so the app can
+authenticate to that gateway. Prefer `headersProvider` for short-lived
+tokens: it runs before every push, and a `401` is retried with backoff, so
+the next attempt picks up a refreshed token instead of losing the batch.
 
 ## Label best practices
 

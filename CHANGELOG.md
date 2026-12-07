@@ -6,8 +6,15 @@
   `handleLifecycle`.
 - Offline queue with `MemoryLogStore` and `FileLogStore`, a size cap that
   drops the oldest entries, and exponential backoff with jitter.
-- Retries on 429 (honouring `Retry-After`) and 5xx; drops batches on other
-  4xx.
+- Retries on 401, 408, 429 (honouring `Retry-After`) and 5xx; drops
+  batches on other 4xx.
+- `LokiClient.headersProvider` for per-request credentials (short-lived
+  tokens).
+- Size limits: `maxFieldLength`, `maxLineBytes` and `maxBatchBytes` in
+  `LokiOptions`.
+- `beforeSend` hook and `LokiEvent.redacted` for removing personal data.
+- `FileLogStore` saves are coalesced and incremental, and loading decodes
+  on a background isolate.
 - Label guard with a configurable allow-list.
 - `LokiErrorHooks` for `FlutterError.onError`, `PlatformDispatcher.onError`
   and `runZonedGuarded`.

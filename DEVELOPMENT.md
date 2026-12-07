@@ -39,7 +39,9 @@ lib/
   loki_flutter.dart          The only public library. Every public name is
                              exported here with an explicit `show`.
   src/
-    entry.dart               LokiEntry, LokiBatch (+ JSON for persistence)
+    entry.dart               LokiEntry, LokiBatch (+ JSON for persistence),
+                             utf8Length
+    event.dart               LokiEvent: what beforeSend sees
     client.dart              LokiClient, LokiPushResult, payload encoding,
                              status classification
     label_guard.dart         LabelGuard: label allow-list
@@ -73,27 +75,29 @@ Logger.info(...)
   ▼
 LokiLogHandler.call(record)
   │  drop if below minLevel or logged from inside the send loop
-  │  labels = staticLabels + level + LokiMessage.labels
+  │  build LokiEvent → beforeSend (null or throw → drop)
+  │  labels = staticLabels + level + event.labels
   │  LabelGuard.apply → accepted labels / everything else → fields
-  │  LokiLineFormat.format(message, fields + logger + error + stack)
+  │  buildLine: truncate strings > maxFieldLength, format,
+  │             fall back to a short line if > maxLineBytes
   ▼
 LokiShipper.add(entry)               synchronous, never awaits
   │  _buffer.add, enforce cap
-  │  buffer ≥ batchSize? → flush()
+  │  buffer ≥ batchSize or ≥ maxBatchBytes? → flush()
   │  also: periodic timer (flushInterval), lifecycle, close()
   ▼
 LokiShipper.flush()
   │  wait for the store to be restored (first call only)
-  │  _cutBatch: buffer → new LokiBatch at the end of _queue
-  │  _persist: LogStore.save(whole queue)
+  │  _cutBatch: buffer → batches of ≤ batchSize / ≈maxBatchBytes
+  │  _persist (awaited): coalesced LogStore.save(queue)
   │  no retry pending? → _drain()
   ▼
 _drainLoop (inside a zone marked lokiInternalZoneKey)
   │  send _queue.first with LokiClient.push
-  │  2xx        → remove, persist, next batch
-  │  other 4xx  → drop batch, persist, next batch
-  │  429 / 5xx / network error / timeout
-  │             → attempts++, schedule retry timer, persist, stop
+  │  2xx        → remove, request save (not awaited), next batch
+  │  other 4xx  → drop batch, request save, next batch
+  │  401 / 408 / 429 / 5xx / network error / timeout / headersProvider error
+  │             → attempts++, schedule retry timer, request save, stop
   ▼
 retry timer fires → flush() → _drain() again
 ```
@@ -115,10 +119,12 @@ tests.
    `flush`, `persist`, `retryNow`, `close`, the error hooks,
    `LokiClient.push`) catch everything. `LokiClient.push` reports failures
    in `LokiPushResult` instead of throwing. Callbacks supplied by the user
-   (`onDiagnostic`, the guard's `onWarning`) are wrapped too.
+   (`onDiagnostic`, the guard's `onWarning`) are wrapped too. A throwing
+   `beforeSend` drops the entry: privacy fails closed.
 3. **Never block.** `add` is synchronous and O(1) amortised, apart from cap
    trimming. Encoding, I/O and HTTP happen in `flush` and are never awaited
-   by `call`.
+   by `call`. Work on the UI isolate per save is proportional to what
+   changed, not to the queue size (see `FileLogStore`).
 4. **No self-logging loops.** The package never logs through
    `package:logging`. Its own messages go to `onDiagnostic`, which by
    default calls `dart:developer` `log` only in debug builds. Records logged
@@ -134,6 +140,10 @@ tests.
    line.
 7. **Bounded memory.** `pendingEntries` (buffer + queue) never exceeds
    `maxQueuedEntries`. The oldest entries are dropped first.
+8. **Bounded sizes.** No line produced by the handler exceeds
+   `maxLineBytes`, and no batch exceeds `batchSize` entries or (unless a
+   single entry is bigger) `maxBatchBytes`. Truncated output is still valid
+   JSON or logfmt.
 
 ## Components
 
@@ -147,7 +157,10 @@ tests.
   are nanosecond strings: microseconds plus `000`. Microseconds stay below
   2^53, so this is exact on the web too.
 - `classify` is the single place that decides what to retry: 2xx succeeds,
-  429 and 5xx are retried, any other status drops the batch. `Retry-After`
+  401, 408, 429 and 5xx are retried, any other status drops the batch. 401
+  is retried because with `headersProvider` the next attempt can carry a
+  refreshed token; a permanently wrong token just backs off until the
+  queue cap evicts. `Retry-After`
   is parsed only as whole seconds; HTTP dates are ignored.
 - `close()` closes the `http.Client` only if the `LokiClient` created it.
   `LokiLogHandler.close()` does **not** close the client.
@@ -187,6 +200,8 @@ The core state machine. Its state:
 | `_draining` | the in-flight drain future; prevents two concurrent drains |
 | `_ready` | completes once stored batches have been restored |
 | `_failing`, `_droppingForCap` | latches that de-duplicate diagnostics |
+| `_saving`, `_dirty` | save coalescing: one save in flight, rerun if state changed |
+| `_bufferBytes` | `sizeEstimate` sum of the buffer, for the byte trigger |
 
 Notes:
 
@@ -196,9 +211,16 @@ Notes:
   of a batch, then the buffer. The batch being sent may be trimmed while its
   request is in flight; that is safe because `push` gets a copy
   (`List.of(batch.entries)`).
-- Persistence is a full snapshot (`LogStore.save(queue)`) after every
-  change. That is simple and crash-safe, but costs O(queue) per write. If
-  that becomes a problem, add an append-style API to `LogStore`.
+- Persistence: `_persist()` marks the queue dirty and returns the running
+  save loop, which keeps saving until nothing changed during the last save.
+  So an awaited `_persist()` always covers the caller's state, and a burst
+  of changes costs one or two saves. `flush`/`persist` await it (data is on
+  disk before sending); the send loop does not; `close()` awaits the last
+  save.
+- `_cutBatch` splits the buffer by `batchSize` and `maxBatchBytes`, so a
+  flush that runs after many synchronous `add`s still makes right-sized
+  batches. `LokiEntry.sizeEstimate` is the line's UTF-8 length plus labels
+  plus a fixed overhead, cached per entry.
 - `close()` makes one last delivery attempt without scheduling a retry.
   Whatever is left stays in the store for the next start.
 
@@ -211,6 +233,13 @@ and fields, and a `Map` contributes fields. Level names follow Grafana's
 conventions (`lokiLevelName`). Lifecycle handling: `paused`, `hidden` and
 `detached` call `flush()`, which persists before sending; `resumed` calls
 `retryNow()`; `inactive` does nothing.
+
+`log()` builds a `LokiEvent` (message, level, time, logger name, per-entry
+labels, fields, error and stack as strings) and passes it to `beforeSend`
+before anything else, so redaction sees the raw data and labels it adds are
+still guarded. `buildLine` enforces `maxFieldLength` and `maxLineBytes`; the
+fallback line keeps only `msg`, `logger`, `level`, `truncated` and
+`original_bytes`.
 
 ### LokiErrorHooks (`error_hooks.dart`)
 
@@ -231,9 +260,19 @@ export 'x_stub.dart' if (dart.library.io) 'x_io.dart';
 ```
 
 Every variant must expose the **same API**. `FileLogStore` on the web is a
-`MemoryLogStore` with `isSupported == false`. On io, `FileLogStore`
-serialises writes through a future chain, writes to `path.tmp` and renames
-it over `path`, and deletes the file if it can't be parsed.
+`MemoryLogStore` with `isSupported == false` and a `lastEncodedCount` that
+is always 0. On io, `FileLogStore`:
+
+- caches each batch's JSON keyed by id, and re-encodes only when the batch
+  is new or its `attempts` or entry count changed (the only mutations);
+- encodes synchronously in `save` (so later mutations can't race the
+  write), then streams the chunks to `path.tmp` through an `IOSink` and
+  renames it over `path`, serialised through a future chain;
+- decodes in `Isolate.run` on `load`, falling back to the current isolate
+  if spawning fails, and deletes the file only when it really can't be
+  parsed (`FormatException` or a wrong shape).
+
+`MemoryLogStore` keeps references to the batches, not copies.
 
 ## Testing
 
@@ -243,9 +282,11 @@ it over `path`, and deletes the file if it can't be parsed.
 | `label_guard_test.dart` | allow-list, warnings, invalid names/values, handler end to end |
 | `batching_test.dart` | flush on size, interval, lifecycle, close |
 | `backoff_test.dart` | RetryPolicy math, retry/drop per status, ordering, `retryNow`, `maxAttempts`, diagnostic de-duplication |
-| `queue_test.dart` | queue cap, restore from store, batch JSON round-trip |
-| `file_log_store_test.dart` | VM only (`@TestOn('vm')`): save/load, corrupt file |
+| `queue_test.dart` | queue cap, restore from store, batch JSON round-trip, save coalescing |
+| `file_log_store_test.dart` | VM only (`@TestOn('vm')`): save/load, corrupt or wrong-shape file, incremental encoding |
 | `handler_test.dart` | record mapping, levels, `minLevel`, logfmt, never-throw, no feedback loop, error hooks |
+| `size_limits_test.dart` | `utf8Length`, batch cuts by count and bytes, field truncation, oversized-line fallback |
+| `before_send_test.dart` | redaction (nested), drop, fail-closed on throw, guarded labels, `copyWith` removal |
 
 Techniques:
 
@@ -369,6 +410,14 @@ can still show 160/160, but pub.dev also checks that the repository
 contains this package, so push the code before publishing.
 
 ## Gotchas
+
+- **`Isolate.run` closures must not capture `this`.** A closure that reads
+  a field captures the whole object; if that holds a `Future` or `IOSink`,
+  sending it fails. Copy what you need into a local first (see
+  `FileLogStore.load`). Never treat that failure as corrupt data.
+- **Conditional-export variants are type-checked through the stub.** The
+  analyzer resolves `file_log_store.dart` to the stub, so a member added
+  only to the io class is "undefined" in tests. Add it to every variant.
 
 - **Stream listeners and zones.** `Logger.onRecord` callbacks run in the
   zone where `listen()` was called, not the zone that logged. That is why
