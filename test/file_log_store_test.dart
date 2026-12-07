@@ -76,4 +76,96 @@ void main() {
     expect(await FileLogStore(path).load(), isEmpty);
     expect(File(path).existsSync(), isFalse);
   });
+
+  group('shared path', () {
+    test('a single store owns its file and never warns', () async {
+      final path = '${dir.path}/q.json';
+      final warnings = <String>[];
+      final store = FileLogStore(path, onWarning: warnings.add);
+      await store.load();
+      await store.save([
+        LokiBatch(id: '1', entries: [entry('a')]),
+      ]);
+      await store.save([
+        LokiBatch(id: '1', entries: [entry('a')]),
+      ]);
+      expect(warnings, isEmpty);
+      expect(store.isDisplaced, isFalse);
+      expect(File('$path.owner').existsSync(), isTrue);
+      expect(
+        dir.listSync().where((e) => e.path.endsWith('.sidecar')),
+        isEmpty,
+      );
+    });
+
+    test('a displaced store moves to a sidecar instead of overwriting',
+        () async {
+      final path = '${dir.path}/q.json';
+      final warnings = <String>[];
+      final a = FileLogStore(path, onWarning: warnings.add);
+      await a.load();
+      final b = FileLogStore(path);
+      await b.load(); // b now owns the file
+
+      await a.save([
+        LokiBatch(id: 'a1', entries: [entry('from a')]),
+      ]);
+      await b.save([
+        LokiBatch(id: 'b1', entries: [entry('from b')]),
+      ]);
+      await a.save([
+        LokiBatch(id: 'a1', entries: [entry('from a')]),
+        LokiBatch(id: 'a2', entries: [entry('from a 2')]),
+      ]);
+
+      expect(a.isDisplaced, isTrue);
+      expect(b.isDisplaced, isFalse);
+      expect(warnings.single, contains('took over'));
+
+      // The next store to load gets both queues and removes the sidecar.
+      final c = FileLogStore(path);
+      final loaded = await c.load();
+      expect(
+        loaded.expand((x) => x.entries).map((e) => e.line),
+        unorderedEquals(['from b', 'from a', 'from a 2']),
+      );
+      expect(
+        dir.listSync().where((e) => e.path.endsWith('.sidecar')),
+        isEmpty,
+      );
+    });
+
+    test('claims the file on first save even without load', () async {
+      final path = '${dir.path}/q.json';
+      final store = FileLogStore(path);
+      await store.save([
+        LokiBatch(id: '1', entries: [entry('a')]),
+      ]);
+      expect(File('$path.owner').existsSync(), isTrue);
+      expect((await FileLogStore(path).load()).single.id, '1');
+    });
+
+    test('two shippers sharing a path lose nothing', () async {
+      final path = '${dir.path}/q.json';
+      final offline = FakeLoki(List.filled(10, 503));
+      final s1 = LokiShipper(
+        client: offline.client(),
+        store: FileLogStore(path),
+        options: const LokiOptions(batchSize: 1),
+      );
+      final s2 = LokiShipper(
+        client: offline.client(),
+        store: FileLogStore(path),
+        options: const LokiOptions(batchSize: 1),
+      );
+      s1.add(entry('one'));
+      s2.add(entry('two'));
+      await s1.close();
+      await s2.close();
+      final lines = (await FileLogStore(path).load())
+          .expand((b) => b.entries)
+          .map((e) => e.line);
+      expect(lines, unorderedEquals(['one', 'two']));
+    });
+  });
 }

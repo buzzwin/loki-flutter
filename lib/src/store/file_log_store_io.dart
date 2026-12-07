@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 
 import 'package:loki_flutter/src/entry.dart';
 import 'package:loki_flutter/src/store/log_store.dart';
@@ -18,12 +19,22 @@ import 'package:loki_flutter/src/store/log_store.dart';
 /// crash mid-write never leaves a half-written queue. A file that cannot be
 /// parsed is discarded.
 ///
-/// Use one file per isolate: two isolates sharing a path overwrite each
-/// other. In Flutter apps, put the file in the application support or cache
+/// Prefer one file per isolate. If two stores do share a path (two
+/// handlers, or a background isolate running the same setup code), they do
+/// not overwrite each other: the store that loaded last owns the file
+/// (recorded in `path.owner`), and the other one notices before its next
+/// save, switches to its own `path.<id>.sidecar` file and reports it
+/// through [onWarning]. The next store to load the path adopts sidecar
+/// files. An entry may then be sent twice, which Loki ignores as a
+/// duplicate.
+///
+/// In Flutter apps, put the file in the application support or cache
 /// directory (for example from `path_provider`).
 class FileLogStore implements LogStore {
   /// Creates a store that writes to [path].
-  FileLogStore(this.path);
+  FileLogStore(this.path, {this.onWarning})
+      : _token = _newToken(),
+        _target = path;
 
   /// Path of the queue file.
   final String path;
@@ -31,8 +42,64 @@ class FileLogStore implements LogStore {
   /// Whether batches are really written to disk on this platform.
   static bool get isSupported => true;
 
+  /// Called once if another store takes over [path].
+  final void Function(String message)? onWarning;
+
+  final String _token;
+  String _target;
+  bool _claimed = false;
+  bool _displaced = false;
+
   Future<void> _pending = Future.value();
   final Map<String, _Encoded> _cache = {};
+
+  /// Whether another store took over [path] and this one now writes to its
+  /// own sidecar file.
+  bool get isDisplaced => _displaced;
+
+  File get _ownerFile => File('$path.owner');
+
+  static String _newToken() {
+    final r = Random();
+    return List.generate(4, (_) => r.nextInt(1 << 16).toRadixString(16)).join();
+  }
+
+  Future<void> _claim() async {
+    _claimed = true;
+    try {
+      await File(path).parent.create(recursive: true);
+      await _ownerFile.writeAsString(_token, flush: true);
+    } on Object {
+      // Without an owner file we just cannot detect sharing.
+    }
+  }
+
+  /// Whether this store still owns [path]; switches to a sidecar if not.
+  Future<void> _checkOwnership() async {
+    if (_displaced) return;
+    if (!_claimed) {
+      await _claim();
+      return;
+    }
+    String? owner;
+    try {
+      owner = await _ownerFile.readAsString();
+    } on Object {
+      return; // Unknown: keep writing to the main file.
+    }
+    if (owner.trim() == _token) return;
+    _displaced = true;
+    _target = '$path.$_token.sidecar';
+    try {
+      onWarning?.call(
+        'Another FileLogStore took over $path (shared between isolates or '
+        'handlers?). This one now writes to $_target. Use a separate path '
+        'per isolate.',
+      );
+    } on Object {
+      // Never let a callback break persistence.
+    }
+  }
 
   /// Batches encoded by the last [save] call (for tests and diagnostics).
   int lastEncodedCount = 0;
@@ -40,13 +107,51 @@ class FileLogStore implements LogStore {
   @override
   Future<List<LokiBatch>> load() async {
     await _pending;
-    final file = File(path);
+    await _claim();
+    final batches = <LokiBatch>[
+      ...await _readOrDiscard(File(path)),
+      for (final sidecar in _sidecars()) ...await _adopt(sidecar),
+    ];
+    for (final b in batches) {
+      _cache[b.id] = _Encoded(b.attempts, b.entries.length, null);
+    }
+    return batches;
+  }
+
+  /// Sidecar files left by stores that were displaced from [path].
+  List<File> _sidecars() {
+    try {
+      final file = File(path);
+      final prefix = '${file.uri.pathSegments.last}.';
+      return [
+        for (final e in file.parent.listSync())
+          if (e is File &&
+              e.uri.pathSegments.last.startsWith(prefix) &&
+              e.path.endsWith('.sidecar'))
+            e,
+      ];
+    } on Object {
+      return const [];
+    }
+  }
+
+  Future<List<LokiBatch>> _adopt(File sidecar) async {
+    final batches = await _readOrDiscard(sidecar);
+    try {
+      if (sidecar.existsSync()) await sidecar.delete();
+    } on Object {
+      // Ignore; it will be adopted again later (duplicates are harmless).
+    }
+    return batches;
+  }
+
+  /// Reads a queue file. A missing file is empty; a corrupt one is deleted.
+  static Future<List<LokiBatch>> _readOrDiscard(File file) async {
     if (!file.existsSync()) return [];
-    final filePath = path; // Capture only the path: `this` is not sendable.
-    List<LokiBatch> batches;
+    final filePath = file.path; // Capture only the path: sendable.
     try {
       try {
-        batches = await Isolate.run(() => _decode(filePath));
+        return await Isolate.run(() => _decode(filePath));
       } on FormatException {
         rethrow;
         // A file with the wrong shape is corrupt data, not a bug here.
@@ -55,7 +160,7 @@ class FileLogStore implements LogStore {
         rethrow;
       } on Object {
         // Isolates unavailable or failed for another reason: decode here.
-        batches = await _decode(filePath);
+        return await _decode(filePath);
       }
     } on Object {
       // Unreadable or corrupt: start fresh rather than fail forever.
@@ -66,10 +171,6 @@ class FileLogStore implements LogStore {
       }
       return [];
     }
-    for (final b in batches) {
-      _cache[b.id] = _Encoded(b.attempts, b.entries.length, null);
-    }
-    return batches;
   }
 
   @override
@@ -109,9 +210,10 @@ class FileLogStore implements LogStore {
   Future<void> _write(List<String> chunks) async {
     IOSink? sink;
     try {
-      final file = File(path);
-      await file.parent.create(recursive: true);
-      final tmp = File('$path.tmp');
+      await _checkOwnership();
+      final target = _target;
+      await File(target).parent.create(recursive: true);
+      final tmp = File('$target.$_token.tmp');
       sink = tmp.openWrite()..write('[');
       for (var i = 0; i < chunks.length; i++) {
         if (i > 0) sink.write(',');
@@ -121,7 +223,7 @@ class FileLogStore implements LogStore {
       await sink.flush();
       await sink.close();
       sink = null;
-      await tmp.rename(path);
+      await tmp.rename(target);
     } on Object {
       // Persisting is best effort; the in-memory queue still holds the data.
       try {
