@@ -57,6 +57,7 @@ lib/
                              selected by conditional export
     platform/
       platform_name*.dart    `platform` label value: io / web / stub
+      gzip*.dart             gzip on io, null (no compression) on web
 test/                        Unit tests; helpers.dart holds FakeLoki
 example/                     Flutter app, docker-compose.yml, Grafana
                              datasource provisioning
@@ -93,8 +94,11 @@ LokiShipper.flush()
   │  no retry pending? → _drain()
   ▼
 _drainLoop (inside a zone marked lokiInternalZoneKey)
+  │  drop entries older than maxEntryAge from _queue.first
   │  send _queue.first with LokiClient.push
   │  2xx        → remove, request save (not awaited), next batch
+  │  400/413/422 with > 1 entry
+  │             → replace with two halves in place, next batch
   │  other 4xx  → drop batch, request save, next batch
   │  401 / 408 / 429 / 5xx / network error / timeout / headersProvider error
   │             → attempts++, schedule retry timer, request save, stop
@@ -162,6 +166,14 @@ tests.
   refreshed token; a permanently wrong token just backs off until the
   queue cap evicts. `Retry-After`
   is parsed only as whole seconds; HTTP dates are ignored.
+- Splitting on 400/413/422 lives in the shipper, not `classify`: the
+  client only reports the status. Splitting relies on Loki dropping exact
+  duplicates (same stream, timestamp and line), which we verified against
+  Loki 3.5, and on Loki storing the valid entries of a partly rejected
+  request (also verified). A batch of n entries with one bad entry costs
+  about 2·log2(n) extra requests.
+- `gzip` compresses bodies over 1 KB through the conditional
+  `gzipBytes`; the web stub returns `null`, so the body goes out as is.
 - `close()` closes the `http.Client` only if the `LokiClient` created it.
   `LokiLogHandler.close()` does **not** close the client.
 
@@ -231,8 +243,11 @@ The adapter between `package:logging` and the shipper. It is callable
 `record.object` is used for structure: a `LokiMessage` contributes labels
 and fields, and a `Map` contributes fields. Level names follow Grafana's
 conventions (`lokiLevelName`). Lifecycle handling: `paused`, `hidden` and
-`detached` call `flush()`, which persists before sending; `resumed` calls
-`retryNow()`; `inactive` does nothing.
+`detached` go through `_onBackground`: warn once if the store is a plain
+`MemoryLogStore`, `persist()` (fast and local), then `flush()` inside
+`backgroundTask` if one is set. The wrapper is untrusted: if it throws or
+never calls `work`, the flush runs anyway, and `work` runs at most once.
+`resumed` calls `retryNow()`; `inactive` does nothing.
 
 `log()` builds a `LokiEvent` (message, level, time, logger name, per-entry
 labels, fields, error and stack as strings) and passes it to `beforeSend`
@@ -270,7 +285,13 @@ is always 0. On io, `FileLogStore`:
   renames it over `path`, serialised through a future chain;
 - decodes in `Isolate.run` on `load`, falling back to the current isolate
   if spawning fails, and deletes the file only when it really can't be
-  parsed (`FormatException` or a wrong shape).
+  parsed (`FormatException` or a wrong shape);
+- guards against sharing: `load()` (or the first save) writes a random
+  token to `path.owner`. Before each write the store re-reads it; if the
+  token changed, another store owns the file, so this one switches for good
+  to `path.<token>.sidecar` and calls `onWarning` once. `load()` adopts
+  (reads, then deletes) every `path.*.sidecar`. Temp files are
+  `<target>.<token>.tmp`, so concurrent writers never share one.
 
 `MemoryLogStore` keeps references to the batches, not copies.
 
@@ -283,10 +304,13 @@ is always 0. On io, `FileLogStore`:
 | `batching_test.dart` | flush on size, interval, lifecycle, close |
 | `backoff_test.dart` | RetryPolicy math, retry/drop per status, ordering, `retryNow`, `maxAttempts`, diagnostic de-duplication |
 | `queue_test.dart` | queue cap, restore from store, batch JSON round-trip, save coalescing |
-| `file_log_store_test.dart` | VM only (`@TestOn('vm')`): save/load, corrupt or wrong-shape file, incremental encoding |
+| `file_log_store_test.dart` | VM only (`@TestOn('vm')`): save/load, corrupt or wrong-shape file, incremental encoding, shared-path ownership and sidecars |
 | `handler_test.dart` | record mapping, levels, `minLevel`, logfmt, never-throw, no feedback loop, error hooks |
 | `size_limits_test.dart` | `utf8Length`, batch cuts by count and bytes, field truncation, oversized-line fallback |
 | `before_send_test.dart` | redaction (nested), drop, fail-closed on throw, guarded labels, `copyWith` removal |
+| `split_test.dart` | splitting on 400/413/422 keeps good entries, no split on 403, `maxEntryAge` |
+| `gzip_test.dart` | VM only: gzip over 1 KB, small bodies uncompressed, off by default |
+| `background_test.dart` | `backgroundTask` wrapping and fallbacks, save before send, in-memory warning |
 
 Techniques:
 
@@ -410,6 +434,14 @@ can still show 160/160, but pub.dev also checks that the repository
 contains this package, so push the code before publishing.
 
 ## Gotchas
+
+- **File locks don't separate isolates.** POSIX `fcntl` locks (what
+  `RandomAccessFile.lock` uses) belong to the process, and Flutter
+  background isolates usually run in the app's process. That is why
+  `FileLogStore` uses an owner token instead of a lock.
+- **Test timestamps must be recent.** `maxEntryAge` drops old entries, so
+  `entry()` in `test/helpers.dart` defaults to now. Pass `at:` for tests
+  that need a fixed time, and only where no shipper is involved.
 
 - **`Isolate.run` closures must not capture `this`.** A closure that reads
   a field captures the whole object; if that holds a `Future` or `IOSink`,

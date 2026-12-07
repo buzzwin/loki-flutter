@@ -15,8 +15,10 @@ keeps your Loki healthy.
 - Keeps unsent logs in a queue (in memory, or on disk with `FileLogStore`)
   and retries with exponential backoff and jitter. The queue is capped; the
   oldest entries are dropped first.
-- Retries `401`, `408`, `429` and `5xx`; drops batches Loki rejects with
-  other `4xx`.
+- Retries `401`, `408`, `429` and `5xx`. When Loki rejects a batch with
+  `400`, `413` or `422`, it splits the batch to drop only the bad entries.
+- Optional gzip, and a hook for finishing the flush in an iOS background
+  task.
 - Refreshes credentials per request, caps line and request sizes, and has a
   `beforeSend` hook for redacting personal data.
 - Never throws into your app, never blocks the UI, and never logs its own
@@ -106,8 +108,48 @@ final loki = LokiLogHandler(
 On the web `FileLogStore` falls back to memory (`FileLogStore.isSupported`
 is `false`). You can implement `LogStore` yourself for other storage.
 `FileLogStore` only re-encodes batches that changed and decodes on a
-background isolate, so a large offline backlog doesn't stall the UI. Use one
-file per isolate.
+background isolate, so a large offline backlog doesn't stall the UI.
+
+Use one file per isolate (for example `loki_queue_bg.json` in a background
+isolate). If two stores do share a path, they don't overwrite each other:
+the one that loaded last owns the file, the other switches to a sidecar file
+and reports it through `FileLogStore(path, onWarning: ...)`, and the next
+launch picks the sidecar up.
+
+### iOS background time
+
+iOS suspends an app a few seconds after it leaves the foreground, often
+mid-request. The queue is always saved *before* sending, so with a
+`FileLogStore` nothing is lost; it is just delivered on the next launch. To
+deliver right away, run the flush inside a `UIApplication` background task
+with `backgroundTask`:
+
+```dart
+const channel = MethodChannel('myapp/background');
+
+final loki = LokiLogHandler(
+  client: client,
+  store: fileStore,
+  backgroundTask: (work) async {
+    int? id;
+    try {
+      id = await channel.invokeMethod<int>('begin');
+    } on MissingPluginException {
+      // Not iOS: just run the work.
+    }
+    try {
+      await work();
+    } finally {
+      if (id != null) await channel.invokeMethod('end', id);
+    }
+  },
+);
+```
+
+The native side is about 20 lines of Swift; see
+[example/README.md](example/README.md#ios-background-time-optional). With
+the default in-memory store, unsent logs are lost if iOS kills the app, and
+the handler says so once in debug builds.
 
 ### Redacting personal data
 
@@ -144,7 +186,21 @@ Loki rejects lines over 256 KB by default and rate-limits large pushes, so:
 - batches are cut at `batchSize` entries or about `maxBatchBytes` (1 MB),
   whichever comes first.
 
-All three are `LokiOptions` fields.
+- entries older than `maxEntryAge` (7 days, Loki's default
+  `reject_old_samples_max_age`) are dropped before sending;
+- if Loki still rejects a batch with `400`, `413` or `422`, the batch is
+  split in half and each half retried, so one bad entry doesn't take the
+  good ones with it. Loki ignores exact duplicates, so re-sending is safe.
+
+These are all `LokiOptions` fields.
+
+### Compression
+
+`LokiClient(gzip: true)` gzips request bodies over 1 KB (JSON log batches
+typically shrink 5-10x). Loki accepts this. It is off by default because a
+gateway that reads or rewrites the body has to decompress it first; proxies
+that pass the body through unchanged are fine. On the web, bodies are sent
+uncompressed.
 
 ### Flutter: uncaught errors
 
