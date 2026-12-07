@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 import 'package:loki_flutter/src/entry.dart';
+import 'package:loki_flutter/src/platform/gzip.dart';
 
 /// Outcome of a single push request. [LokiClient.push] never throws; it
 /// reports failures through this type instead.
@@ -54,6 +55,7 @@ class LokiClient {
     this.tenantId,
     Map<String, String> headers = const {},
     this.headersProvider,
+    this.gzip = false,
     this.timeout = const Duration(seconds: 15),
   })  : pushUri = resolvePushUri(endpoint),
         headers = Map.unmodifiable(headers),
@@ -88,6 +90,16 @@ class LokiClient {
   /// If it throws (for example while offline), the push counts as a
   /// retryable failure. It runs within [timeout].
   final FutureOr<Map<String, String>> Function()? headersProvider;
+
+  /// Gzip request bodies larger than 1 KB and send
+  /// `Content-Encoding: gzip`. JSON log batches typically shrink 5-10x,
+  /// which matters on mobile data.
+  ///
+  /// Loki accepts gzip bodies. Off by default because a gateway that reads
+  /// or rewrites the body must decompress it first; nginx or Envoy passing
+  /// the body through unchanged is fine. Ignored on the web, where bodies
+  /// are always sent uncompressed.
+  final bool gzip;
 
   /// Request timeout. A timeout is treated as a retryable failure.
   final Duration timeout;
@@ -126,7 +138,7 @@ class LokiClient {
   /// Pushes [entries] to Loki. Never throws.
   Future<LokiPushResult> push(Iterable<LokiEntry> entries) async {
     try {
-      final body = jsonEncode(encode(entries));
+      final body = utf8.encode(jsonEncode(encode(entries)));
       final response = await _send(body).timeout(timeout);
       return classify(response.statusCode, response.headers, response.body);
     } on TimeoutException {
@@ -145,9 +157,11 @@ class LokiClient {
     }
   }
 
-  Future<http.Response> _send(String body) async {
+  Future<http.Response> _send(List<int> json) async {
     final dynamicHeaders =
         headersProvider == null ? null : await headersProvider!();
+    final compressed =
+        gzip && json.length > _gzipThreshold ? gzipBytes(json) : null;
     return await _http.post(
       pushUri,
       headers: {
@@ -155,11 +169,14 @@ class LokiClient {
         'Content-Type': 'application/json',
         if (bearerToken != null) 'Authorization': 'Bearer $bearerToken',
         if (tenantId != null) 'X-Scope-OrgID': tenantId!,
+        if (compressed != null) 'Content-Encoding': 'gzip',
         ...?dynamicHeaders,
       },
-      body: body,
+      body: compressed ?? json,
     );
   }
+
+  static const _gzipThreshold = 1024;
 
   /// Maps an HTTP response to a [LokiPushResult]:
   ///
