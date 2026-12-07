@@ -61,4 +61,43 @@ void main() {
     expect(restored.entries.single.labels, {'app': 'a'});
     expect(restored.entries.single.timestamp, DateTime.utc(2026));
   });
+
+  test('coalesces saves while draining a backlog', () async {
+    final store = _SlowStore();
+    final offline = FakeLoki(List.filled(100, 503));
+    final first = LokiShipper(
+      client: offline.client(),
+      store: store,
+      options: const LokiOptions(batchSize: 1),
+    );
+    for (var i = 0; i < 50; i++) {
+      first.add(entry('$i'));
+      await first.flush();
+    }
+    await first.close();
+    expect((await store.load()).length, 50);
+
+    final online = FakeLoki();
+    final second = LokiShipper(client: online.client(), store: store);
+    final savesBefore = store.saves;
+    await second.close();
+    expect(online.lines, hasLength(50));
+    expect(await store.load(), isEmpty, reason: 'final state is saved');
+    expect(
+      store.saves - savesBefore,
+      lessThan(10),
+      reason: 'one save per batch would be 50',
+    );
+  });
+}
+
+class _SlowStore extends MemoryLogStore {
+  int saves = 0;
+
+  @override
+  Future<void> save(List<LokiBatch> batches) async {
+    saves++;
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    await super.save(batches);
+  }
 }

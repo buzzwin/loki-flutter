@@ -76,6 +76,8 @@ class LokiShipper {
   Timer? _flushTimer;
   Timer? _retryTimer;
   Future<void>? _draining;
+  Future<void>? _saving;
+  bool _dirty = false;
   List<LokiEntry> _buffer = [];
   final List<LokiBatch> _queue = [];
   bool _closed = false;
@@ -88,6 +90,9 @@ class LokiShipper {
 
   /// Batches dropped because Loki rejected them or retries ran out.
   int droppedBatches = 0;
+
+  /// Completed `LogStore.save` calls, since creation.
+  int saveCount = 0;
 
   /// Entries buffered or queued but not yet delivered.
   int get pendingEntries =>
@@ -150,6 +155,7 @@ class LokiShipper {
     _retryTimer?.cancel();
     _retryTimer = null;
     await flush();
+    await _saving;
   }
 
   Future<void> _restore() async {
@@ -196,11 +202,25 @@ class LokiShipper {
     if (excess > 0) _buffer.removeRange(0, excess);
   }
 
-  Future<void> _persist() async {
-    try {
-      await store.save(List.of(_queue));
-    } on Object catch (e) {
-      _diag('could not persist queue: $e');
+  /// Requests a save of the current queue. Saves are coalesced: at most one
+  /// runs at a time, and the returned future completes once a save that
+  /// includes the current state has finished. While the send loop drains a
+  /// backlog, many changes collapse into a few saves instead of one per
+  /// batch.
+  Future<void> _persist() {
+    _dirty = true;
+    return _saving ??= _saveLoop().whenComplete(() => _saving = null);
+  }
+
+  Future<void> _saveLoop() async {
+    while (_dirty) {
+      _dirty = false;
+      try {
+        await store.save(List.of(_queue));
+        saveCount++;
+      } on Object catch (e) {
+        _diag('could not persist queue: $e');
+      }
     }
   }
 
@@ -241,11 +261,13 @@ class LokiShipper {
           _diag('giving up on a batch after ${batch.attempts} attempts');
         } else {
           if (!_closed) _scheduleRetry(batch.attempts - 1, result.retryAfter);
-          await _persist();
+          unawaited(_persist());
           return;
         }
       }
-      await _persist();
+      // Not awaited: sending continues while the save runs, and saves
+      // requested meanwhile are coalesced.
+      unawaited(_persist());
     }
   }
 

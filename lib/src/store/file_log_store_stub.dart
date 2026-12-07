@@ -14,4 +14,8 @@ class FileLogStore extends MemoryLogStore {
 
   /// Whether batches are really written to disk on this platform.
   static bool get isSupported => false;
+
+  /// Batches encoded by the last save; always 0 here, since nothing is
+  /// encoded when keeping batches in memory.
+  int get lastEncodedCount => 0;
 }

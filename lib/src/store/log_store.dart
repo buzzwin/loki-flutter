@@ -19,14 +19,13 @@ abstract interface class LogStore {
 /// A [LogStore] that keeps batches in memory only. Unsent logs are lost
 /// when the process exits. This is the default.
 class MemoryLogStore implements LogStore {
-  List<Map<String, Object?>> _data = const [];
+  List<LokiBatch> _batches = const [];
 
   @override
-  Future<List<LokiBatch>> load() async =>
-      [for (final b in _data) LokiBatch.fromJson(b)];
+  Future<List<LokiBatch>> load() async => List.of(_batches);
 
   @override
   Future<void> save(List<LokiBatch> batches) async {
-    _data = [for (final b in batches) b.toJson()];
+    _batches = List.of(batches);
   }
 }
