@@ -53,6 +53,7 @@ class LokiClient {
     this.bearerToken,
     this.tenantId,
     Map<String, String> headers = const {},
+    this.headersProvider,
     this.timeout = const Duration(seconds: 15),
   })  : pushUri = resolvePushUri(endpoint),
         headers = Map.unmodifiable(headers),
@@ -74,6 +75,19 @@ class LokiClient {
 
   /// Extra headers added to every request.
   final Map<String, String> headers;
+
+  /// Called before every request; the headers it returns are added last,
+  /// so they override [headers] and [bearerToken]. Use it for short-lived
+  /// tokens:
+  ///
+  /// ```dart
+  /// headersProvider: () async =>
+  ///     {'Authorization': 'Bearer ${await auth.freshToken()}'},
+  /// ```
+  ///
+  /// If it throws (for example while offline), the push counts as a
+  /// retryable failure. It runs within [timeout].
+  final FutureOr<Map<String, String>> Function()? headersProvider;
 
   /// Request timeout. A timeout is treated as a retryable failure.
   final Duration timeout;
@@ -113,18 +127,7 @@ class LokiClient {
   Future<LokiPushResult> push(Iterable<LokiEntry> entries) async {
     try {
       final body = jsonEncode(encode(entries));
-      final response = await _http
-          .post(
-            pushUri,
-            headers: {
-              ...headers,
-              'Content-Type': 'application/json',
-              if (bearerToken != null) 'Authorization': 'Bearer $bearerToken',
-              if (tenantId != null) 'X-Scope-OrgID': tenantId!,
-            },
-            body: body,
-          )
-          .timeout(timeout);
+      final response = await _send(body).timeout(timeout);
       return classify(response.statusCode, response.headers, response.body);
     } on TimeoutException {
       return const LokiPushResult(
@@ -142,8 +145,29 @@ class LokiClient {
     }
   }
 
-  /// Maps an HTTP response to a [LokiPushResult]: 2xx succeeds, 429 and 5xx
-  /// are retried, any other status drops the batch.
+  Future<http.Response> _send(String body) async {
+    final dynamicHeaders =
+        headersProvider == null ? null : await headersProvider!();
+    return await _http.post(
+      pushUri,
+      headers: {
+        ...headers,
+        'Content-Type': 'application/json',
+        if (bearerToken != null) 'Authorization': 'Bearer $bearerToken',
+        if (tenantId != null) 'X-Scope-OrgID': tenantId!,
+        ...?dynamicHeaders,
+      },
+      body: body,
+    );
+  }
+
+  /// Maps an HTTP response to a [LokiPushResult]:
+  ///
+  /// - 2xx succeeds;
+  /// - 401 (credentials expired or not yet refreshed), 408, 429 and 5xx are
+  ///   retried with backoff;
+  /// - any other status (400, 403, 413, ...) drops the batch, since sending
+  ///   it again would fail the same way.
   static LokiPushResult classify(
     int status,
     Map<String, String> headers,
@@ -156,7 +180,8 @@ class LokiClient {
         statusCode: status,
       );
     }
-    final retryable = status == 429 || status >= 500;
+    final retryable =
+        status == 401 || status == 408 || status == 429 || status >= 500;
     final snippet = body.length > 200 ? '${body.substring(0, 200)}...' : body;
     return LokiPushResult(
       success: false,

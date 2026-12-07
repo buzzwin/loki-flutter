@@ -97,6 +97,30 @@ void main() {
       });
     }
 
+    test('an expired token is retried with a refreshed one', () {
+      fakeAsync((async) {
+        final loki = FakeLoki([401]);
+        var token = 'old';
+        final s = LokiShipper(
+          client: LokiClient(
+            endpoint: Uri.parse('http://loki.test'),
+            httpClient: loki.http_,
+            headersProvider: () => {'Authorization': 'Bearer $token'},
+          ),
+          random: _FixedRandom(0),
+          options: const LokiOptions(batchSize: 1),
+        )..add(entry('a'));
+        async.flushMicrotasks();
+        token = 'new';
+        async.elapse(const Duration(seconds: 1));
+        expect(
+          loki.requests.map((r) => r.headers['Authorization']),
+          ['Bearer old', 'Bearer new'],
+        );
+        expect(s.pendingEntries, 0);
+      });
+    });
+
     test('drops a batch on 4xx other than 429', () {
       fakeAsync((async) {
         final loki = FakeLoki([400]);

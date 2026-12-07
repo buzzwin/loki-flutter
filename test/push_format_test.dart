@@ -87,12 +87,43 @@ void main() {
       expect(c(500).retryable, isTrue);
       expect(c(503).retryable, isTrue);
       expect(c(400).retryable, isFalse);
-      expect(c(401).retryable, isFalse);
+      expect(c(401).retryable, isTrue);
+      expect(c(408).retryable, isTrue);
+      expect(c(403).retryable, isFalse);
       expect(c(413).retryable, isFalse);
       expect(
         c(429, {'retry-after': '7'}).retryAfter,
         const Duration(seconds: 7),
       );
+    });
+
+    test('headersProvider is called per request and overrides', () async {
+      final loki = FakeLoki();
+      var n = 0;
+      final client = LokiClient(
+        endpoint: Uri.parse('http://loki.test'),
+        httpClient: loki.http_,
+        bearerToken: 'static',
+        headersProvider: () async => {'Authorization': 'Bearer t${++n}'},
+      );
+      await client.push([entry('a')]);
+      await client.push([entry('b')]);
+      expect(
+        loki.requests.map((r) => r.headers['Authorization']),
+        ['Bearer t1', 'Bearer t2'],
+      );
+    });
+
+    test('a failing headersProvider is a retryable failure', () async {
+      final loki = FakeLoki();
+      final result = await LokiClient(
+        endpoint: Uri.parse('http://loki.test'),
+        httpClient: loki.http_,
+        headersProvider: () => throw StateError('no token'),
+      ).push([entry('a')]);
+      expect(result.success, isFalse);
+      expect(result.retryable, isTrue);
+      expect(loki.requests, isEmpty);
     });
 
     test('network errors are retryable and never throw', () async {
