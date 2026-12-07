@@ -1,8 +1,8 @@
 name: loki_flutter
 description: Ship logs from Dart and Flutter apps to Grafana Loki with batching, an offline queue, retries and a label guard. Unofficial community package.
 version: 0.1.0
-repository: https://github.com/your-org/loki_flutter
-issue_tracker: https://github.com/your-org/loki_flutter/issues
+repository: https://github.com/buzzwin/loki-flutter
+issue_tracker: https://github.com/buzzwin/loki-flutter/issues
 topics:
   - logging
   - loki
