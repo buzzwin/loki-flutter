@@ -1,0 +1,265 @@
+import 'dart:async';
+import 'dart:developer' as developer;
+
+import 'package:logging/logging.dart';
+import 'package:loki_flutter/src/client.dart';
+import 'package:loki_flutter/src/entry.dart';
+import 'package:loki_flutter/src/label_guard.dart';
+import 'package:loki_flutter/src/line_format.dart';
+import 'package:loki_flutter/src/platform/platform_name.dart';
+import 'package:loki_flutter/src/shipper.dart';
+import 'package:loki_flutter/src/store/log_store.dart';
+
+/// App lifecycle states, mirroring Flutter's `AppLifecycleState` so that the
+/// core package does not depend on Flutter.
+enum LokiLifecycleState {
+  /// Visible and receiving input.
+  resumed,
+
+  /// Visible but not receiving input.
+  inactive,
+
+  /// Not visible (Flutter 3.13+).
+  hidden,
+
+  /// In the background; the OS may suspend the process soon.
+  paused,
+
+  /// The engine is detached; the process may be killed.
+  detached,
+}
+
+/// A log message that carries Loki labels and structured fields.
+///
+/// Pass it as the message to a `package:logging` logger:
+///
+/// ```dart
+/// log.info(LokiMessage('payment failed', fields: {'orderId': id}));
+/// ```
+///
+/// [labels] still go through the label guard: keys outside the allow-list
+/// end up in the log line, not in Loki labels.
+class LokiMessage {
+  /// Creates a message.
+  const LokiMessage(
+    this.message, {
+    this.labels = const {},
+    this.fields = const {},
+  });
+
+  /// The human-readable message.
+  final String message;
+
+  /// Requested stream labels (subject to the label guard).
+  final Map<String, Object?> labels;
+
+  /// Structured fields written into the log line.
+  final Map<String, Object?> fields;
+
+  @override
+  String toString() => message;
+}
+
+/// Ships `package:logging` records to Grafana Loki.
+///
+/// ```dart
+/// final loki = LokiLogHandler(
+///   client: LokiClient(endpoint: Uri.parse('https://logs.example.com')),
+///   labels: {'app': 'shop', 'env': 'prod'},
+/// );
+/// Logger.root.onRecord.listen(loki);
+/// ```
+///
+/// The handler never throws into the app and never blocks: records are
+/// buffered synchronously and sent from timers. Its own failures are
+/// reported through `onDiagnostic` (by default `dart:developer` `log` in
+/// debug builds only), never through `package:logging`, so they cannot loop.
+class LokiLogHandler {
+  /// Creates a handler.
+  ///
+  /// - [labels]: static labels added to every entry, such as `app`, `env`
+  ///   and `version`.
+  /// - [allowedLabels]: label keys that may reach Loki; anything else is
+  ///   moved into the log line.
+  /// - [store]: where unsent batches are kept; defaults to memory. Use
+  ///   `FileLogStore` to keep logs across restarts.
+  /// - [minLevel]: records below this level are ignored.
+  /// - [addPlatformLabel]: adds `platform` (`android`, `ios`, `web`, ...)
+  ///   unless [labels] already sets it.
+  /// - [addLevelLabel]: adds `level` (`debug`, `info`, `warn`, `error`,
+  ///   `critical`, `trace`).
+  /// - [onDiagnostic]: receives the handler's own warnings and delivery
+  ///   problems.
+  LokiLogHandler({
+    required LokiClient client,
+    Map<String, String> labels = const {},
+    Set<String> allowedLabels = LabelGuard.defaultAllowedLabels,
+    LogStore? store,
+    LokiOptions options = const LokiOptions(),
+    this.lineFormat = LokiLineFormat.json,
+    this.minLevel = Level.ALL,
+    this.addPlatformLabel = true,
+    this.addLevelLabel = true,
+    void Function(String message)? onDiagnostic,
+  }) : _onDiagnostic = onDiagnostic ?? _defaultDiagnostic {
+    labelGuard = LabelGuard(allowed: allowedLabels, onWarning: _diagnose);
+    staticLabels = {
+      if (addPlatformLabel) 'platform': currentPlatformName,
+      ...labels,
+    };
+    shipper = LokiShipper(
+      client: client,
+      store: store,
+      options: options,
+      onDiagnostic: _diagnose,
+    );
+    // Validate static labels up front so misconfiguration is reported once,
+    // at startup.
+    labelGuard.apply(staticLabels);
+  }
+
+  /// Guard applied to every entry's labels.
+  late final LabelGuard labelGuard;
+
+  /// Labels requested for every entry (before the guard).
+  late final Map<String, String> staticLabels;
+
+  /// The batching and delivery engine.
+  late final LokiShipper shipper;
+
+  /// Format of the log line.
+  final LokiLineFormat lineFormat;
+
+  /// Records below this level are ignored.
+  final Level minLevel;
+
+  /// Whether a `platform` label is added.
+  final bool addPlatformLabel;
+
+  /// Whether a `level` label is added.
+  final bool addLevelLabel;
+
+  final void Function(String message) _onDiagnostic;
+  bool _handling = false;
+
+  /// Handles a log record; pass the handler to `Logger.onRecord.listen`.
+  void call(LogRecord record) {
+    if (record.level < minLevel) return;
+    final fields = <String, Object?>{
+      if (record.loggerName.isNotEmpty) 'logger': record.loggerName,
+    };
+    var labels = const <String, Object?>{};
+    final object = record.object;
+    if (object is LokiMessage) {
+      labels = object.labels;
+      fields.addAll(object.fields);
+    } else if (object is Map) {
+      object.forEach((k, v) => fields['$k'] = v);
+    }
+    log(
+      record.message,
+      level: record.level,
+      time: record.time,
+      labels: labels,
+      fields: fields,
+      error: record.error,
+      stackTrace: record.stackTrace,
+    );
+  }
+
+  /// Listens to [logger] (the root logger by default).
+  StreamSubscription<LogRecord> attach([Logger? logger]) =>
+      (logger ?? Logger.root).onRecord.listen(call);
+
+  /// Logs directly, without `package:logging`. Never throws.
+  void log(
+    String message, {
+    Level level = Level.INFO,
+    DateTime? time,
+    Map<String, Object?> labels = const {},
+    Map<String, Object?> fields = const {},
+    Object? error,
+    StackTrace? stackTrace,
+  }) {
+    // Drop records produced by our own send path, and re-entrant calls.
+    if (_handling || isInsideLokiInternals) return;
+    _handling = true;
+    try {
+      final guarded = labelGuard.apply({
+        ...staticLabels,
+        if (addLevelLabel) 'level': lokiLevelName(level),
+        ...labels,
+      });
+      final allFields = <String, Object?>{
+        ...guarded.fields,
+        ...fields,
+        if (!addLevelLabel) 'level': lokiLevelName(level),
+        if (error != null) 'error': error.toString(),
+        if (stackTrace != null) 'stack': stackTrace.toString(),
+      };
+      shipper.add(
+        LokiEntry(
+          timestamp: (time ?? DateTime.now()).toUtc(),
+          line: lineFormat.format(message, allFields),
+          labels: guarded.labels,
+        ),
+      );
+    } on Object catch (e) {
+      _diagnose('could not handle log record: $e');
+    } finally {
+      _handling = false;
+    }
+  }
+
+  /// Flushes buffered entries and tries to send them.
+  Future<void> flush() => shipper.flush();
+
+  /// Call from a Flutter `WidgetsBindingObserver.didChangeAppLifecycleState`.
+  ///
+  /// Going to the background persists the queue and makes a send attempt;
+  /// returning to the foreground retries immediately instead of waiting for
+  /// the backoff timer.
+  Future<void> handleLifecycle(LokiLifecycleState state) async {
+    switch (state) {
+      case LokiLifecycleState.resumed:
+        await shipper.retryNow();
+      case LokiLifecycleState.paused:
+      case LokiLifecycleState.hidden:
+      case LokiLifecycleState.detached:
+        // flush() persists before it sends, so nothing is lost if the OS
+        // suspends the process mid-request.
+        await shipper.flush();
+      case LokiLifecycleState.inactive:
+        break;
+    }
+  }
+
+  /// Flushes, makes a final delivery attempt and stops timers. Unsent
+  /// entries stay in the store. Does not close the [LokiClient].
+  Future<void> close() => shipper.close();
+
+  void _diagnose(String message) {
+    try {
+      _onDiagnostic(message);
+    } on Object {
+      // Never let a diagnostic callback break logging.
+    }
+  }
+
+  static void _defaultDiagnostic(String message) {
+    var debug = false;
+    assert(debug = true, 'only true in debug builds');
+    if (debug) developer.log(message, name: 'loki_flutter');
+  }
+}
+
+/// Maps a `package:logging` level to a level name Grafana recognises.
+String lokiLevelName(Level level) {
+  final v = level.value;
+  if (v < Level.FINE.value) return 'trace';
+  if (v < Level.INFO.value) return 'debug';
+  if (v < Level.WARNING.value) return 'info';
+  if (v < Level.SEVERE.value) return 'warn';
+  if (v < Level.SHOUT.value) return 'error';
+  return 'critical';
+}
