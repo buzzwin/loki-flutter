@@ -4,6 +4,7 @@ import 'dart:developer' as developer;
 import 'package:logging/logging.dart';
 import 'package:loki_flutter/src/client.dart';
 import 'package:loki_flutter/src/entry.dart';
+import 'package:loki_flutter/src/event.dart';
 import 'package:loki_flutter/src/label_guard.dart';
 import 'package:loki_flutter/src/line_format.dart';
 import 'package:loki_flutter/src/platform/platform_name.dart';
@@ -90,6 +91,8 @@ class LokiLogHandler {
   ///   `critical`, `trace`).
   /// - [onDiagnostic]: receives the handler's own warnings and delivery
   ///   problems.
+  /// - [beforeSend]: inspects, rewrites or drops each event before it is
+  ///   queued; use it to redact personal data.
   LokiLogHandler({
     required LokiClient client,
     Map<String, String> labels = const {},
@@ -100,6 +103,7 @@ class LokiLogHandler {
     this.minLevel = Level.ALL,
     this.addPlatformLabel = true,
     this.addLevelLabel = true,
+    this.beforeSend,
     void Function(String message)? onDiagnostic,
   }) : _onDiagnostic = onDiagnostic ?? _defaultDiagnostic {
     labelGuard = LabelGuard(allowed: allowedLabels, onWarning: _diagnose);
@@ -139,6 +143,22 @@ class LokiLogHandler {
   /// Whether a `level` label is added.
   final bool addLevelLabel;
 
+  /// Called synchronously for every event that passed [minLevel], before
+  /// labels are checked and the line is formatted. Return the event
+  /// (changed or not) to send it, or `null` to drop it.
+  ///
+  /// Use it to remove personal data, secrets or noisy events. It runs on
+  /// the logging call path, so keep it fast. If it throws, the entry is
+  /// dropped (never sent unredacted) and a diagnostic is reported.
+  ///
+  /// ```dart
+  /// beforeSend: (e) => e.loggerName == 'http' ? null : e.redacted(emailRe),
+  /// ```
+  final LokiEvent? Function(LokiEvent event)? beforeSend;
+
+  /// Entries dropped by [beforeSend] (returned `null` or threw).
+  int droppedByBeforeSend = 0;
+
   final void Function(String message) _onDiagnostic;
   bool _handling = false;
 
@@ -148,9 +168,7 @@ class LokiLogHandler {
     // Listeners run in the zone that called listen(), so check the zone the
     // record was logged from to catch records produced by our own sends.
     if (record.zone?[lokiInternalZoneKey] == true) return;
-    final fields = <String, Object?>{
-      if (record.loggerName.isNotEmpty) 'logger': record.loggerName,
-    };
+    final fields = <String, Object?>{};
     var labels = const <String, Object?>{};
     final object = record.object;
     if (object is LokiMessage) {
@@ -163,6 +181,7 @@ class LokiLogHandler {
       record.message,
       level: record.level,
       time: record.time,
+      loggerName: record.loggerName,
       labels: labels,
       fields: fields,
       error: record.error,
@@ -179,6 +198,7 @@ class LokiLogHandler {
     String message, {
     Level level = Level.INFO,
     DateTime? time,
+    String loggerName = '',
     Map<String, Object?> labels = const {},
     Map<String, Object?> fields = const {},
     Object? error,
@@ -188,22 +208,49 @@ class LokiLogHandler {
     if (_handling || isInsideLokiInternals) return;
     _handling = true;
     try {
+      var event = LokiEvent(
+        message: message,
+        level: level,
+        time: time ?? DateTime.now(),
+        loggerName: loggerName,
+        labels: labels,
+        fields: fields,
+        error: error?.toString(),
+        stackTrace: stackTrace?.toString(),
+      );
+      final hook = beforeSend;
+      if (hook != null) {
+        final LokiEvent? result;
+        try {
+          result = hook(event);
+        } on Object catch (e) {
+          droppedByBeforeSend++;
+          _diagnose('beforeSend threw, entry dropped: $e');
+          return;
+        }
+        if (result == null) {
+          droppedByBeforeSend++;
+          return;
+        }
+        event = result;
+      }
       final guarded = labelGuard.apply({
         ...staticLabels,
-        if (addLevelLabel) 'level': lokiLevelName(level),
-        ...labels,
+        if (addLevelLabel) 'level': lokiLevelName(event.level),
+        ...event.labels,
       });
       final allFields = <String, Object?>{
+        if (event.loggerName.isNotEmpty) 'logger': event.loggerName,
         ...guarded.fields,
-        ...fields,
-        if (!addLevelLabel) 'level': lokiLevelName(level),
-        if (error != null) 'error': error.toString(),
-        if (stackTrace != null) 'stack': stackTrace.toString(),
+        ...event.fields,
+        if (!addLevelLabel) 'level': lokiLevelName(event.level),
+        if (event.error != null) 'error': event.error,
+        if (event.stackTrace != null) 'stack': event.stackTrace,
       };
       shipper.add(
         LokiEntry(
-          timestamp: (time ?? DateTime.now()).toUtc(),
-          line: buildLine(message, allFields),
+          timestamp: event.time.toUtc(),
+          line: buildLine(event.message, allFields),
           labels: guarded.labels,
         ),
       );

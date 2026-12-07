@@ -9,6 +9,7 @@ library;
 export 'src/client.dart' show LokiClient, LokiPushResult;
 export 'src/entry.dart' show LokiBatch, LokiEntry;
 export 'src/error_hooks.dart' show LokiErrorHooks;
+export 'src/event.dart' show LokiEvent;
 export 'src/handler.dart'
     show LokiLifecycleState, LokiLogHandler, LokiMessage, lokiLevelName;
 export 'src/label_guard.dart' show GuardedLabels, LabelGuard;
