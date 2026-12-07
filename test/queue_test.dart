@@ -1,0 +1,64 @@
+import 'package:fake_async/fake_async.dart';
+import 'package:loki_flutter/loki_flutter.dart';
+import 'package:test/test.dart';
+
+import 'helpers.dart';
+
+void main() {
+  test('caps the queue and drops the oldest entries', () {
+    fakeAsync((async) {
+      final loki = FakeLoki([503]);
+      final s = LokiShipper(
+        client: loki.client(),
+        options: const LokiOptions(
+          batchSize: 2,
+          maxQueuedEntries: 5,
+          retry: RetryPolicy(initialDelay: Duration(minutes: 1), jitter: 0),
+        ),
+      );
+      for (var i = 0; i < 9; i++) {
+        s.add(entry('$i'));
+        async.flushMicrotasks();
+      }
+      expect(s.pendingEntries, 5);
+      expect(s.droppedForCap, 4);
+      async.elapse(const Duration(minutes: 1));
+      // First request failed with 0,1; afterwards only the newest 5 remain.
+      expect(loki.lines.skip(2), ['4', '5', '6', '7', '8']);
+    });
+  });
+
+  test('restores unsent batches from the store on start', () async {
+    final store = MemoryLogStore();
+    final offline = FakeLoki([503]);
+    final first = LokiShipper(
+      client: offline.client(),
+      store: store,
+      options: const LokiOptions(batchSize: 1),
+    )..add(entry('kept'));
+    await first.close();
+    expect((await store.load()).single.entries.single.line, 'kept');
+
+    final online = FakeLoki();
+    final second = LokiShipper(client: online.client(), store: store);
+    await second.flush();
+    expect(online.lines, ['kept']);
+    expect(await store.load(), isEmpty);
+    await second.close();
+  });
+
+  test('batches round-trip through JSON', () {
+    final b = LokiBatch(
+      id: 'b1',
+      attempts: 2,
+      entries: [
+        entry('x', labels: {'app': 'a'}),
+      ],
+    );
+    final restored = LokiBatch.fromJson(b.toJson());
+    expect(restored.id, 'b1');
+    expect(restored.attempts, 2);
+    expect(restored.entries.single.labels, {'app': 'a'});
+    expect(restored.entries.single.timestamp, DateTime.utc(2026));
+  });
+}
