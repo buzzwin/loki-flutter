@@ -203,7 +203,7 @@ class LokiLogHandler {
       shipper.add(
         LokiEntry(
           timestamp: (time ?? DateTime.now()).toUtc(),
-          line: lineFormat.format(message, allFields),
+          line: buildLine(message, allFields),
           labels: guarded.labels,
         ),
       );
@@ -212,6 +212,48 @@ class LokiLogHandler {
     } finally {
       _handling = false;
     }
+  }
+
+  /// Formats a line, enforcing `LokiOptions.maxFieldLength` and
+  /// `LokiOptions.maxLineBytes`.
+  ///
+  /// Strings longer than `maxFieldLength` are cut with a
+  /// `…[truncated N chars]` marker and the line gets `truncated: true`. If
+  /// the line is still over `maxLineBytes` (for example because of a huge
+  /// map field), it is replaced by a short line that keeps the start of the
+  /// message, `logger`, `level`, `truncated: true` and `original_bytes`.
+  /// Either way the line stays valid JSON or logfmt.
+  String buildLine(String message, Map<String, Object?> fields) {
+    final options = shipper.options;
+    var truncated = false;
+    String cut(String s, int max) {
+      if (s.length <= max) return s;
+      truncated = true;
+      var end = max;
+      final last = s.codeUnitAt(end - 1);
+      if (last >= 0xD800 && last <= 0xDBFF) end--; // keep surrogate pairs
+      return '${s.substring(0, end)}…[truncated ${s.length - end} chars]';
+    }
+
+    final max = options.maxFieldLength;
+    final msg = cut(message, max);
+    final cutFields = <String, Object?>{
+      for (final e in fields.entries)
+        e.key: e.value is String ? cut(e.value! as String, max) : e.value,
+    };
+    if (truncated) cutFields['truncated'] = true;
+    final line = lineFormat.format(msg, cutFields);
+    final bytes = utf8Length(line);
+    if (bytes <= options.maxLineBytes) return line;
+
+    // Still too big: fall back to a line that is small by construction.
+    final keep = (options.maxLineBytes ~/ 8).clamp(16, 1024);
+    return lineFormat.format(cut(message, keep), {
+      for (final k in const ['logger', 'level'])
+        if (fields[k] is String) k: cut(fields[k]! as String, 128),
+      'truncated': true,
+      'original_bytes': bytes,
+    });
   }
 
   /// Flushes buffered entries and tries to send them.

@@ -36,6 +36,13 @@ class LokiEntry {
   /// Timestamp in nanoseconds since the epoch, as Loki expects it.
   String get timestampNanos => '${timestamp.microsecondsSinceEpoch}000';
 
+  /// Approximate size of this entry in a push request, in bytes: the UTF-8
+  /// length of the line plus its labels and fixed JSON overhead.
+  late final int sizeEstimate = utf8Length(line) +
+      labels.entries
+          .fold<int>(0, (n, e) => n + e.key.length + e.value.length + 6) +
+      32;
+
   /// A stable key identifying this entry's label set.
   String get streamKey {
     final keys = labels.keys.toList()..sort();
@@ -48,6 +55,26 @@ class LokiEntry {
         'line': line,
         'labels': labels,
       };
+}
+
+/// Number of bytes [s] takes in UTF-8, computed without encoding it.
+int utf8Length(String s) {
+  var bytes = 0;
+  for (var i = 0; i < s.length; i++) {
+    final c = s.codeUnitAt(i);
+    if (c < 0x80) {
+      bytes += 1;
+    } else if (c < 0x800) {
+      bytes += 2;
+    } else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+      // Surrogate pair: one 4-byte code point.
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
 }
 
 /// A group of entries sent to Loki in a single push request.

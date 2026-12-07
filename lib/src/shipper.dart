@@ -22,7 +22,15 @@ class LokiOptions {
     this.flushInterval = const Duration(seconds: 5),
     this.maxQueuedEntries = 10000,
     this.retry = const RetryPolicy(),
+    this.maxBatchBytes = 1024 * 1024,
+    this.maxLineBytes = 64 * 1024,
+    this.maxFieldLength = 16 * 1024,
   })  : assert(batchSize > 0, 'batchSize must be > 0'),
+        assert(
+          maxLineBytes <= maxBatchBytes,
+          'maxLineBytes must be <= maxBatchBytes',
+        ),
+        assert(maxFieldLength > 0, 'maxFieldLength must be > 0'),
         assert(maxQueuedEntries > 0, 'maxQueuedEntries must be > 0');
 
   /// Entries buffered before a flush is triggered.
@@ -37,6 +45,21 @@ class LokiOptions {
 
   /// Backoff used after a retryable failure.
   final RetryPolicy retry;
+
+  /// Approximate upper bound for one push request body. A batch is cut
+  /// early when it would exceed this. Keep it well below your Loki or
+  /// gateway request limit (Loki's default ingestion burst is a few MB).
+  final int maxBatchBytes;
+
+  /// Largest log line `LokiLogHandler` produces, in UTF-8 bytes. Loki
+  /// rejects lines over its `max_line_size` (256 KB by default). Lines that
+  /// are still too long after [maxFieldLength] truncation are replaced by a
+  /// short line with `truncated: true` and `original_bytes`.
+  final int maxLineBytes;
+
+  /// Longest string (message, error, stack trace or string field), in
+  /// characters, before `LokiLogHandler` truncates it with a marker.
+  final int maxFieldLength;
 }
 
 /// Buffers entries, groups them into batches, persists unsent batches and
@@ -79,6 +102,7 @@ class LokiShipper {
   Future<void>? _saving;
   bool _dirty = false;
   List<LokiEntry> _buffer = [];
+  int _bufferBytes = 0;
   final List<LokiBatch> _queue = [];
   bool _closed = false;
   bool _failing = false;
@@ -106,8 +130,12 @@ class LokiShipper {
     if (_closed) return;
     try {
       _buffer.add(entry);
+      _bufferBytes += entry.sizeEstimate;
       _enforceCap();
-      if (_buffer.length >= options.batchSize) unawaited(flush());
+      if (_buffer.length >= options.batchSize ||
+          _bufferBytes >= options.maxBatchBytes) {
+        unawaited(flush());
+      }
     } on Object catch (e) {
       _diag('add failed: $e');
     }
@@ -168,11 +196,32 @@ class LokiShipper {
     }
   }
 
+  /// Moves the buffer into batches of at most `batchSize` entries and
+  /// about `maxBatchBytes` bytes (a single larger entry gets its own batch).
   void _cutBatch() {
     if (_buffer.isEmpty) return;
-    final id = '${DateTime.now().microsecondsSinceEpoch}-${_seq++}';
-    _queue.add(LokiBatch(id: id, entries: _buffer));
+    var current = <LokiEntry>[];
+    var bytes = 0;
+    void close() {
+      if (current.isEmpty) return;
+      final id = '${DateTime.now().microsecondsSinceEpoch}-${_seq++}';
+      _queue.add(LokiBatch(id: id, entries: current));
+      current = [];
+      bytes = 0;
+    }
+
+    for (final e in _buffer) {
+      if (current.length >= options.batchSize ||
+          (current.isNotEmpty &&
+              bytes + e.sizeEstimate > options.maxBatchBytes)) {
+        close();
+      }
+      current.add(e);
+      bytes += e.sizeEstimate;
+    }
+    close();
     _buffer = [];
+    _bufferBytes = 0;
   }
 
   void _enforceCap() {
@@ -199,7 +248,10 @@ class LokiShipper {
         excess = 0;
       }
     }
-    if (excess > 0) _buffer.removeRange(0, excess);
+    if (excess > 0) {
+      _buffer.removeRange(0, excess);
+      _bufferBytes = _buffer.fold<int>(0, (n, e) => n + e.sizeEstimate);
+    }
   }
 
   /// Requests a save of the current queue. Saves are coalesced: at most one
