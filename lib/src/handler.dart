@@ -145,6 +145,9 @@ class LokiLogHandler {
   /// Handles a log record; pass the handler to `Logger.onRecord.listen`.
   void call(LogRecord record) {
     if (record.level < minLevel) return;
+    // Listeners run in the zone that called listen(), so check the zone the
+    // record was logged from to catch records produced by our own sends.
+    if (record.zone?[lokiInternalZoneKey] == true) return;
     final fields = <String, Object?>{
       if (record.loggerName.isNotEmpty) 'logger': record.loggerName,
     };
