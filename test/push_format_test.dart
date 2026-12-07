@@ -6,13 +6,15 @@ import 'package:test/test.dart';
 
 import 'helpers.dart';
 
+final _t = DateTime.utc(2026);
+
 void main() {
   group('LokiClient.encode', () {
     test('groups entries into streams by label set, keeping order', () {
       final payload = LokiClient.encode([
-        entry('a', labels: {'app': 'x', 'level': 'info'}),
-        entry('b', labels: {'app': 'x', 'level': 'error'}),
-        entry('c', labels: {'level': 'info', 'app': 'x'}),
+        entry('a', labels: {'app': 'x', 'level': 'info'}, at: _t),
+        entry('b', labels: {'app': 'x', 'level': 'error'}, at: _t),
+        entry('c', labels: {'level': 'info', 'app': 'x'}, at: _t),
       ]);
       final streams = payload['streams']! as List;
       expect(streams, hasLength(2));

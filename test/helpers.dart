@@ -42,5 +42,13 @@ class FakeLoki {
       ];
 }
 
-LokiEntry entry(String line, {Map<String, String> labels = const {}}) =>
-    LokiEntry(timestamp: DateTime.utc(2026), line: line, labels: labels);
+LokiEntry entry(
+  String line, {
+  Map<String, String> labels = const {},
+  DateTime? at,
+}) =>
+    LokiEntry(
+      timestamp: at ?? DateTime.now().toUtc(),
+      line: line,
+      labels: labels,
+    );

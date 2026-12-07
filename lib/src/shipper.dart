@@ -25,6 +25,7 @@ class LokiOptions {
     this.maxBatchBytes = 1024 * 1024,
     this.maxLineBytes = 64 * 1024,
     this.maxFieldLength = 16 * 1024,
+    this.maxEntryAge = const Duration(days: 7),
   })  : assert(batchSize > 0, 'batchSize must be > 0'),
         assert(
           maxLineBytes <= maxBatchBytes,
@@ -60,6 +61,11 @@ class LokiOptions {
   /// Longest string (message, error, stack trace or string field), in
   /// characters, before `LokiLogHandler` truncates it with a marker.
   final int maxFieldLength;
+
+  /// Entries older than this are dropped before sending, because Loki
+  /// rejects them (`reject_old_samples_max_age`, 7 days by default). Match
+  /// it to your Loki config, or set `null` to send everything.
+  final Duration? maxEntryAge;
 }
 
 /// Buffers entries, groups them into batches, persists unsent batches and
@@ -114,6 +120,12 @@ class LokiShipper {
 
   /// Batches dropped because Loki rejected them or retries ran out.
   int droppedBatches = 0;
+
+  /// Entries dropped because they were older than `maxEntryAge`.
+  int droppedTooOld = 0;
+
+  /// Rejected batches that were split to isolate bad entries.
+  int splitBatches = 0;
 
   /// Completed `LogStore.save` calls, since creation.
   int saveCount = 0;
@@ -286,6 +298,7 @@ class LokiShipper {
   Future<void> _drainLoop() async {
     while (_queue.isNotEmpty && _retryTimer == null) {
       final batch = _queue.first;
+      _dropTooOld(batch);
       if (batch.entries.isEmpty) {
         _queue.remove(batch);
         continue;
@@ -296,6 +309,33 @@ class LokiShipper {
         if (_failing) {
           _failing = false;
           _diag('delivery recovered');
+        }
+      } else if (!result.retryable &&
+          batch.entries.length > 1 &&
+          _splitStatuses.contains(result.statusCode)) {
+        // One bad entry (too old, too long, out of order) or a body that is
+        // too large: split and retry each half, so only the bad entries
+        // are dropped. Loki ignores exact duplicates, so re-sending entries
+        // it already accepted is harmless.
+        final mid = batch.entries.length ~/ 2;
+        final index = _queue.indexOf(batch);
+        if (index != -1) {
+          _queue
+            ..removeAt(index)
+            ..insertAll(index, [
+              LokiBatch(
+                id: '${batch.id}a',
+                entries: batch.entries.sublist(0, mid),
+              ),
+              LokiBatch(
+                id: '${batch.id}b',
+                entries: batch.entries.sublist(mid),
+              ),
+            ]);
+        }
+        if (splitBatches++ == 0) {
+          _diag('Loki rejected a batch (${result.error}); splitting it to '
+              'drop only the bad entries');
         }
       } else if (!result.retryable) {
         _queue.remove(batch);
@@ -320,6 +360,23 @@ class LokiShipper {
       // Not awaited: sending continues while the save runs, and saves
       // requested meanwhile are coalesced.
       unawaited(_persist());
+    }
+  }
+
+  static const _splitStatuses = {400, 413, 422};
+
+  void _dropTooOld(LokiBatch batch) {
+    final maxAge = options.maxEntryAge;
+    if (maxAge == null) return;
+    final cutoff = DateTime.now().subtract(maxAge);
+    final before = batch.entries.length;
+    batch.entries.removeWhere((e) => e.timestamp.isBefore(cutoff));
+    final dropped = before - batch.entries.length;
+    if (dropped > 0) {
+      if (droppedTooOld == 0) {
+        _diag('dropping entries older than $maxAge; Loki would reject them');
+      }
+      droppedTooOld += dropped;
     }
   }
 

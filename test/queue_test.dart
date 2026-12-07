@@ -52,7 +52,7 @@ void main() {
       id: 'b1',
       attempts: 2,
       entries: [
-        entry('x', labels: {'app': 'a'}),
+        entry('x', labels: {'app': 'a'}, at: DateTime.utc(2026)),
       ],
     );
     final restored = LokiBatch.fromJson(b.toJson());
