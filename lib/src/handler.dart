@@ -9,6 +9,7 @@ import 'package:loki_flutter/src/label_guard.dart';
 import 'package:loki_flutter/src/line_format.dart';
 import 'package:loki_flutter/src/platform/platform_name.dart';
 import 'package:loki_flutter/src/shipper.dart';
+import 'package:loki_flutter/src/store/file_log_store.dart';
 import 'package:loki_flutter/src/store/log_store.dart';
 
 /// App lifecycle states, mirroring Flutter's `AppLifecycleState` so that the
@@ -104,6 +105,7 @@ class LokiLogHandler {
     this.addPlatformLabel = true,
     this.addLevelLabel = true,
     this.beforeSend,
+    this.backgroundTask,
     void Function(String message)? onDiagnostic,
   }) : _onDiagnostic = onDiagnostic ?? _defaultDiagnostic {
     labelGuard = LabelGuard(allowed: allowedLabels, onWarning: _diagnose);
@@ -155,6 +157,33 @@ class LokiLogHandler {
   /// beforeSend: (e) => e.loggerName == 'http' ? null : e.redacted(emailRe),
   /// ```
   final LokiEvent? Function(LokiEvent event)? beforeSend;
+
+  /// Wraps the work done when the app goes to the background, so the app
+  /// can ask the OS for time to finish it.
+  ///
+  /// iOS suspends an app seconds after it leaves the foreground, often in
+  /// the middle of a push. The queue is always saved to the `LogStore`
+  /// *before* sending, so with a `FileLogStore` nothing is lost (the batch
+  /// is retried later), but delivery waits for the next launch. To send
+  /// right away, run the work inside `UIApplication.beginBackgroundTask`
+  /// through a platform channel (see the README):
+  ///
+  /// ```dart
+  /// backgroundTask: (work) async {
+  ///   final id = await channel.invokeMethod<int>('begin');
+  ///   try {
+  ///     await work();
+  ///   } finally {
+  ///     await channel.invokeMethod('end', id);
+  ///   }
+  /// },
+  /// ```
+  ///
+  /// The wrapper must call `work` exactly once. If it throws, the work is
+  /// run without it.
+  final Future<void> Function(Future<void> Function() work)? backgroundTask;
+
+  bool _warnedMemoryStore = false;
 
   /// Entries dropped by [beforeSend] (returned `null` or threw).
   int droppedByBeforeSend = 0;
@@ -318,12 +347,44 @@ class LokiLogHandler {
       case LokiLifecycleState.paused:
       case LokiLifecycleState.hidden:
       case LokiLifecycleState.detached:
-        // flush() persists before it sends, so nothing is lost if the OS
-        // suspends the process mid-request.
-        await shipper.flush();
+        await _onBackground();
       case LokiLifecycleState.inactive:
         break;
     }
+  }
+
+  Future<void> _onBackground() async {
+    final store = shipper.store;
+    if (!_warnedMemoryStore &&
+        store is MemoryLogStore &&
+        store is! FileLogStore) {
+      _warnedMemoryStore = true;
+      _diagnose(
+        'app went to the background with an in-memory LogStore: unsent logs '
+        'are lost if the OS kills the app. Use FileLogStore to keep them.',
+      );
+    }
+    // Save first: it is fast and local, so the queue is safe even if the
+    // OS suspends the process before or during the network request.
+    await shipper.persist();
+    final wrapper = backgroundTask;
+    if (wrapper == null) {
+      await shipper.flush();
+      return;
+    }
+    var ran = false;
+    Future<void> work() async {
+      if (ran) return;
+      ran = true;
+      await shipper.flush();
+    }
+
+    try {
+      await wrapper(work);
+    } on Object catch (e) {
+      _diagnose('backgroundTask failed, flushing without it: $e');
+    }
+    if (!ran) await work();
   }
 
   /// Flushes, makes a final delivery attempt and stops timers. Unsent

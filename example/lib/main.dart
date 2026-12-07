@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:logging/logging.dart';
 import 'package:loki_flutter/loki_flutter.dart';
 import 'package:path_provider/path_provider.dart';
@@ -15,6 +16,34 @@ const lokiUrl = String.fromEnvironment(
 );
 
 final log = Logger('example');
+
+/// Native side: see "iOS background time" in the package README.
+const _backgroundChannel = MethodChannel('loki_flutter_example/background');
+
+/// Runs [work] inside a UIApplication background task on iOS, so a flush
+/// started when the app is backgrounded can finish. Without the native
+/// handler (Android, web, desktop) the work just runs.
+Future<void> runInBackgroundTask(Future<void> Function() work) async {
+  int? id;
+  try {
+    id = await _backgroundChannel.invokeMethod<int>('begin');
+  } on MissingPluginException {
+    // No native handler on this platform.
+  } on PlatformException {
+    // Could not start a background task; run the work anyway.
+  }
+  try {
+    await work();
+  } finally {
+    if (id != null) {
+      try {
+        await _backgroundChannel.invokeMethod<void>('end', id);
+      } on Object {
+        // Ending is best effort; iOS also ends it on expiry.
+      }
+    }
+  }
+}
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -34,6 +63,7 @@ Future<void> main() async {
     },
     store: store,
     options: const LokiOptions(flushInterval: Duration(seconds: 2)),
+    backgroundTask: runInBackgroundTask,
     onDiagnostic: (m) => debugPrint('[loki] $m'),
   );
 

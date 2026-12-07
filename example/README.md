@@ -22,3 +22,38 @@ Platform notes:
   pushes. Put a gateway or proxy that adds CORS headers in front of Loki.
 - **Port 3100 taken?** Change the published port in `docker-compose.yml` and
   pass the new URL with `--dart-define=LOKI_URL=...`.
+
+## iOS background time (optional)
+
+`main.dart` passes `runInBackgroundTask` as the handler's `backgroundTask`.
+To let iOS keep the app alive long enough to finish the flush, add this to
+`ios/Runner/AppDelegate.swift` inside `application(_:didFinishLaunchingWithOptions:)`,
+after `GeneratedPluginRegistrant.register(with: self)`:
+
+```swift
+let controller = window?.rootViewController as! FlutterViewController
+let channel = FlutterMethodChannel(
+  name: "loki_flutter_example/background",
+  binaryMessenger: controller.binaryMessenger)
+channel.setMethodCallHandler { call, result in
+  switch call.method {
+  case "begin":
+    var id: UIBackgroundTaskIdentifier = .invalid
+    id = UIApplication.shared.beginBackgroundTask(withName: "loki_flush") {
+      UIApplication.shared.endBackgroundTask(id)  // time ran out
+      id = .invalid
+    }
+    result(id.rawValue)
+  case "end":
+    if let raw = call.arguments as? Int {
+      UIApplication.shared.endBackgroundTask(UIBackgroundTaskIdentifier(rawValue: raw))
+    }
+    result(nil)
+  default:
+    result(FlutterMethodNotImplemented)
+  }
+}
+```
+
+Without it the app still works: the queue is saved before sending, and
+anything not delivered is sent on the next launch.
