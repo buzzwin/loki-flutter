@@ -251,6 +251,13 @@ authenticate to that gateway. Prefer `headersProvider` for short-lived
 tokens: it runs before every push, and a `401` is retried with backoff, so
 the next attempt picks up a refreshed token instead of losing the batch.
 
+Grafana's own answer to the same problem is the Faro collector (Grafana
+Cloud Frontend Observability, or Grafana Alloy's `faro.receiver`): a public
+ingest endpoint built to take traffic straight from apps. It speaks the
+Faro protocol, not Loki's push API, so `loki_flutter` cannot send to it. If
+you want a ready-made public endpoint rather than your own gateway, use the
+official [`faro`](https://pub.dev/packages/faro) SDK (see below).
+
 ## Label best practices
 
 Loki indexes each distinct label set as a separate stream. Labels with many
@@ -272,6 +279,32 @@ You can change the allow-list with `allowedLabels:`. Only add keys with a
 small, fixed set of values (for example `region` or `flavor`).
 
 ## How it compares
+
+### Grafana Faro (`faro`)
+
+Grafana Labs publishes [`faro`](https://pub.dev/packages/faro), the
+official Grafana Faro Flutter SDK. It is a real user monitoring (RUM) SDK:
+sessions, app start times, ANR detection, HTTP and navigation tracking,
+user actions, errors and logs, sent to a Faro collector and stored in Loki
+and Tempo. If you want that in Grafana, start with Faro.
+
+`loki_flutter` is narrower:
+
+| | `loki_flutter` | `faro` |
+|---|---|---|
+| What it sends | Your `package:logging` logs | RUM telemetry, including logs |
+| Destination | Any Loki push endpoint, or your gateway | A Faro collector (Grafana Cloud or Alloy) |
+| Runs on | Any Dart: Flutter (all platforms), server, CLI | Flutter iOS and Android; web in community beta |
+| Dependencies | `http`, `logging` | Flutter plus several plugins and OpenTelemetry |
+| Maintained by | Community (unofficial) | Grafana Labs |
+
+Choose `loki_flutter` when you want plain, structured logs from shared Dart
+code (including backends and CLIs) in a Loki you already run, with little
+setup and few dependencies. Choose `faro` when you want full app monitoring
+in Grafana, or a public collector instead of running a gateway. You can
+use both.
+
+### Crash reporters
 
 `loki_flutter` complements crash reporters such as Sentry or Firebase
 Crashlytics; it does not replace them. Crash reporters group crashes, do
